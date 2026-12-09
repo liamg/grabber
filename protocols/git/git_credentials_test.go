@@ -186,9 +186,10 @@ func TestAuthCandidates_LazyResolution(t *testing.T) {
 	if *called {
 		t.Error("building the chain must not consult the system credential helper")
 	}
-	// Two configured credentials, the dynamic function, and the system helper.
-	if len(candidates) != 4 {
-		t.Fatalf("got %d candidates, want 4", len(candidates))
+	// Two configured credentials, the dynamic function, the git config
+	// extraheader and the system helper.
+	if len(candidates) != 5 {
+		t.Fatalf("got %d candidates, want 5", len(candidates))
 	}
 
 	var users []string
