@@ -318,14 +318,30 @@ type Downloader struct {
 	repoURL string
 	// subdir narrows the download to one directory of the repository. It stays at
 	// its repository-relative path in the destination.
-	subdir string
-	ref    string
-	depth  int
+	subdir        string
+	ref           string
+	depth         int
+	insteadOfUser *url.Userinfo
 }
 
 var _ protocols.Downloadable = (*Downloader)(nil)
 
 func (d *Downloader) Download(ctx context.Context, tmpDir string, s settings.Settings) (bool, error) {
+	// git's url.<base>.insteadOf rules are system configuration, so they are a
+	// system fallback. Rewriting first means the SSRF check sees the real target.
+	if !s.NoSystemFallback {
+		rewritten := *d
+		rewritten.repoURL = rewriteInsteadOf(d.repoURL)
+		if u, err := url.Parse(rewritten.repoURL); rewritten.repoURL != d.repoURL && err == nil && u.User != nil {
+			if _, ok := u.User.Password(); ok {
+				rewritten.insteadOfUser = u.User
+				u.User = nil
+				rewritten.repoURL = u.String()
+			}
+		}
+		d = &rewritten
+	}
+
 	// Try each candidate URL in turn (the URL as given, then a scheme fallback).
 	candidates := d.cloneCandidates(s)
 
@@ -864,6 +880,8 @@ func authOptions(auth any) ([]client.Option, error) {
 		return []client.Option{client.WithSSHAuth(newSSHAuth(a))}, nil
 	case *http.BasicAuth:
 		return []client.Option{client.WithHTTPAuth(a)}, nil
+	case *headerAuth:
+		return []client.Option{client.WithHTTPAuth(a)}, nil
 	default:
 		return nil, fmt.Errorf("unsupported git auth type %T", auth)
 	}
@@ -880,7 +898,8 @@ type authCandidate struct {
 }
 
 // authCandidates returns the ordered credential chain for the remote, yielding
-// *ssh.PublicKeysCallback for SSH remotes and *http.BasicAuth for HTTP(S) ones.
+// *ssh.PublicKeysCallback for SSH remotes and *http.BasicAuth or *headerAuth for
+// HTTP(S) ones.
 // An empty chain (or one where every source declines) means anonymous access.
 func (d *Downloader) authCandidates(ctx context.Context, s settings.Settings) []authCandidate {
 	// SSH offers every identity in a single handshake and lets the server pick,
@@ -937,15 +956,31 @@ func (d *Downloader) authCandidates(ctx context.Context, s settings.Settings) []
 			return nil, nil
 		}})
 
-		// The system git credential helper (e.g. osxkeychain, manager-core).
-		// This is a system fallback and is skipped when disabled.
+		// The system git config: an insteadOf credential, its
+		// http.<url>.extraheader, then its credential helper (e.g. osxkeychain,
+		// manager-core). git sends the header before it asks a helper. All are
+		// system fallbacks and are skipped when disabled.
 		if !s.NoSystemFallback && (u.Scheme == "https" || u.Scheme == "http") {
-			candidates = append(candidates, authCandidate{resolve: func() (any, error) {
-				if auth := credentialFillFunc(ctx, u.Scheme, u.Hostname(), urlUser); auth != nil {
-					return auth, nil
-				}
-				return nil, nil
-			}})
+			if d.insteadOfUser != nil {
+				candidates = append(candidates, authCandidate{resolve: func() (any, error) {
+					password, _ := d.insteadOfUser.Password()
+					return &http.BasicAuth{Username: d.insteadOfUser.Username(), Password: password}, nil
+				}})
+			}
+			candidates = append(candidates,
+				authCandidate{resolve: func() (any, error) {
+					if auth := extraHeaderAuth(ctx, d.repoURL, u.Host); auth != nil {
+						return auth, nil
+					}
+					return nil, nil
+				}},
+				authCandidate{resolve: func() (any, error) {
+					if auth := credentialFillFunc(ctx, u.Scheme, u.Hostname(), urlUser); auth != nil {
+						return auth, nil
+					}
+					return nil, nil
+				}},
+			)
 		}
 	}
 
