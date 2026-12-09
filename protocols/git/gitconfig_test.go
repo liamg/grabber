@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/liamg/grabber/settings"
@@ -15,12 +16,15 @@ import (
 )
 
 // setGitConfigEnv passes key/value pairs to git through GIT_CONFIG_*, the way
-// a CI job does.
+// a CI job does. It also drops the cached insteadOf rules, before and after.
 func setGitConfigEnv(t *testing.T, pairs ...string) {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git binary not found")
 	}
+	resetInsteadOfRules := func() { insteadOfRules = sync.OnceValue(loadInsteadOfRules) }
+	resetInsteadOfRules()
+	t.Cleanup(resetInsteadOfRules)
 	t.Setenv("GIT_CONFIG_COUNT", strconv.Itoa(len(pairs)/2))
 	for i := 0; i < len(pairs); i += 2 {
 		n := strconv.Itoa(i / 2)
@@ -188,7 +192,7 @@ func TestRewriteInsteadOf(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			setGitConfigEnv(t, tt.config...)
 
-			if got := rewriteInsteadOf(context.Background(), tt.rawURL); got != tt.want {
+			if got := rewriteInsteadOf(tt.rawURL); got != tt.want {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})

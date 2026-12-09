@@ -331,7 +331,7 @@ func (d *Downloader) Download(ctx context.Context, tmpDir string, s settings.Set
 	// system fallback. Rewriting first means the SSRF check sees the real target.
 	if !s.NoSystemFallback {
 		rewritten := *d
-		rewritten.repoURL = rewriteInsteadOf(ctx, d.repoURL)
+		rewritten.repoURL = rewriteInsteadOf(d.repoURL)
 		if u, err := url.Parse(rewritten.repoURL); rewritten.repoURL != d.repoURL && err == nil && u.User != nil {
 			if _, ok := u.User.Password(); ok {
 				rewritten.insteadOfUser = u.User

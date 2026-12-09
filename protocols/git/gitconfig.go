@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/liamg/grabber/internal/childenv"
 )
@@ -20,9 +21,19 @@ type headerAuth struct {
 	value string
 }
 
+// insteadOfRule is one url.<base>.insteadOf entry: prefix is replaced by base.
+type insteadOfRule struct {
+	base   string
+	prefix string
+}
+
 // repoEnv names the variables that point git at a repository. gitConfig removes
 // them, so the config of a checkout in the environment is not read.
 var repoEnv = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG"}
+
+// insteadOfRules reads git's insteadOf rules once per process, so a scan with
+// many remotes runs git once. A config change needs a new process.
+var insteadOfRules = sync.OnceValue(loadInsteadOfRules)
 
 // Authorizer sets the header only on requests to the repository's own host.
 // The header is always Authorization, which Go drops on a cross-host redirect.
@@ -94,23 +105,32 @@ func extraHeaderAuth(ctx context.Context, repoURL, host string) *headerAuth {
 
 // rewriteInsteadOf applies git's url.<base>.insteadOf rules to rawURL: the
 // longest matching prefix is replaced with its base, as git does.
-func rewriteInsteadOf(ctx context.Context, rawURL string) string {
-	out, ok := gitConfig(ctx, "-z", "--get-regexp", `^url\..*\.insteadof$`)
-	if !ok {
+func rewriteInsteadOf(rawURL string) string {
+	var best insteadOfRule
+	for _, r := range insteadOfRules() {
+		if len(r.prefix) > len(best.prefix) && strings.HasPrefix(rawURL, r.prefix) {
+			best = r
+		}
+	}
+	if best.prefix == "" {
 		return rawURL
 	}
+	return best.base + strings.TrimPrefix(rawURL, best.prefix)
+}
 
-	var base, prefix string
+func loadInsteadOfRules() []insteadOfRule {
+	out, ok := gitConfig(context.Background(), "-z", "--get-regexp", `^url\..*\.insteadof$`)
+	if !ok {
+		return nil
+	}
+	var rules []insteadOfRule
 	for entry := range strings.SplitSeq(out, "\x00") {
 		key, value, found := strings.Cut(entry, "\n")
-		if !found || len(value) <= len(prefix) || !strings.HasPrefix(rawURL, value) {
+		if !found {
 			continue
 		}
-		base = strings.TrimSuffix(strings.TrimPrefix(key, "url."), ".insteadof")
-		prefix = value
+		base := strings.TrimSuffix(strings.TrimPrefix(key, "url."), ".insteadof")
+		rules = append(rules, insteadOfRule{base: base, prefix: value})
 	}
-	if prefix == "" {
-		return rawURL
-	}
-	return base + strings.TrimPrefix(rawURL, prefix)
+	return rules
 }
